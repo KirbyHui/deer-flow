@@ -86,17 +86,35 @@ def records(messages, cap: int = 16000) -> list[dict]:
 
 # Use the Unicode script property to cover Han characters outside ideograph blocks.
 _SINGLE_HAN_CHAR = regex.compile(r"\p{Script=Han}")
+_SCRIPT_RUN = regex.compile(r"\p{Script=Han}+|[^\p{Script=Han}]+")
+_MAX_LEGACY_BIGRAMS = 32
 
 
 def _token_spans(folded: str):
-    """Preserve indexed token positions in casefolded text without changing tokenization."""
+    """Preserve indexed token positions in casefolded text while splitting Han and non-Han runs."""
     for match in re.finditer(r"[^\W_]+", folded):
         word = match.group()
-        if re.search(r"[\u3400-\u9fff]", word):
-            for index in range(max(1, len(word) - 1)):
-                yield word[index : index + 2], match.start() + index, match.start() + min(index + 2, len(word))
-        else:
-            yield word, match.start(), match.end()
+        word_start = match.start()
+        for run in _SCRIPT_RUN.finditer(word):
+            part = run.group()
+            part_start = word_start + run.start()
+            if _SINGLE_HAN_CHAR.match(part):
+                for index in range(max(1, len(part) - 1)):
+                    yield part[index : index + 2], part_start + index, part_start + min(index + 2, len(part))
+            else:
+                yield part, part_start, part_start + len(part)
+
+
+def _fts_quote(term: str) -> str:
+    return '"' + term.replace('"', '""') + '"'
+
+
+def _legacy_bigram_match(terms_list: list[str]) -> str:
+    clauses = []
+    for term in terms_list:
+        bigrams = list(dict.fromkeys(term[index : index + 2] for index in range(len(term) - 1)))[:_MAX_LEGACY_BIGRAMS]
+        clauses.append("(" + " AND ".join(_fts_quote(bg) for bg in bigrams) + ")")
+    return " OR ".join(clauses)
 
 
 def _tokens(text: str) -> list[str]:
@@ -233,33 +251,101 @@ def lookup(state: dict, runtime, *, query: str | None = None, source_id: str | N
                 present = db.execute(f"SELECT count(*) FROM batches WHERE id IN ({placeholders})", batches).fetchone()[0]
                 if present != len(batches) and status != "unavailable":
                     status = "partially_expired"
-                rows = ()
                 if source_id:
-                    rows = db.execute(f"SELECT payload FROM sources WHERE batch IN ({placeholders}) AND id=? ORDER BY rowid LIMIT 1", [*batches, source_id])
+                    for (payload,) in db.execute(f"SELECT payload FROM sources WHERE batch IN ({placeholders}) AND id=? ORDER BY rowid LIMIT 1", [*batches, source_id]):
+                        row = json.loads(payload)
+                        if row["id"] not in latest_active:
+                            found.setdefault(row["id"], row)
                 elif archive_limit:
-                    match = keywords[0] if single_han else " OR ".join('"' + term.replace('"', '""') + '"' for term in keywords)
-                    # Single Han characters can occur only inside an indexed bigram; keep existing archives searchable.
-                    predicate = "instr(words, ?) > 0" if single_han else "sources MATCH ?"
                     role_filter = " AND json_extract(payload, '$.role') = ?" if role is not None else ""
-                    parameters = [match, *batches, *([role] if role is not None else [])]
-                    # Approximate single-term relevance by indexed document length (terms are deduplicated).
-                    order_by = "length(words) - length(replace(words, ' ', '')), rowid" if single_han else "rank"
-                    if latest_first:
-                        # Recapture moves the checkpoint reference while keeping its stored row IDs.
-                        batch_positions = " ".join(f"WHEN ? THEN {position}" for position in range(len(batches)))
-                        order_by = f"CASE batch {batch_positions} END DESC, rowid DESC"
-                        parameters.extend(batches)
-                    # Sort the bounded archive before taking distinct sources.
-                    # A SQL row limit can hide distinct sources behind duplicates.
-                    rows = db.execute(f"SELECT payload FROM sources WHERE {predicate} AND batch IN ({placeholders}){role_filter} ORDER BY {order_by}", parameters)
-                for (payload,) in rows:
-                    row = json.loads(payload)
-                    if row["id"] in latest_active:
-                        continue
-                    # Repeated archives share one result slot in either order.
-                    found.setdefault(row["id"], row)
-                    if len(found) == archive_limit:
-                        break
+                    role_params = [role] if role is not None else []
+                    batch_rank = {batch_id: position for position, batch_id in enumerate(batches)}
+                    if single_han:
+                        # Single Han characters can occur only inside an indexed bigram; keep existing archives searchable.
+                        parameters = [keywords[0], *batches, *role_params]
+                        order_by = "length(words) - length(replace(words, ' ', '')), rowid"
+                        if latest_first:
+                            batch_positions = " ".join(f"WHEN ? THEN {position}" for position in range(len(batches)))
+                            order_by = f"CASE batch {batch_positions} END DESC, rowid DESC"
+                            parameters.extend(batches)
+                        for (payload,) in db.execute(f"SELECT payload FROM sources WHERE instr(words, ?) > 0 AND batch IN ({placeholders}){role_filter} ORDER BY {order_by}", parameters):
+                            row = json.loads(payload)
+                            if row["id"] in latest_active:
+                                continue
+                            found.setdefault(row["id"], row)
+                            if len(found) == archive_limit:
+                                break
+                    else:
+                        match = " OR ".join(_fts_quote(term) for term in keywords)
+                        parameters = [match, *batches, *role_params]
+                        order_by = "rank"
+                        if latest_first:
+                            batch_positions = " ".join(f"WHEN ? THEN {position}" for position in range(len(batches)))
+                            order_by = f"CASE batch {batch_positions} END DESC, rowid DESC"
+                            parameters.extend(batches)
+                        # Sort the bounded archive before taking distinct sources.
+                        # A SQL row limit can hide distinct sources behind duplicates.
+                        primary_hits = [
+                            (batch_id, rowid, json.loads(payload))
+                            for batch_id, rowid, payload in db.execute(
+                                f"SELECT batch, rowid, payload FROM sources WHERE sources MATCH ? AND batch IN ({placeholders}){role_filter} ORDER BY {order_by}",
+                                parameters,
+                            )
+                        ]
+                        # Read-only compatibility for legacy archives written before Han and
+                        # non-Han runs were tokenized separately: recover mixed-script rows
+                        # whose non-Han keyword was split into bigrams, verified against exact
+                        # whole-word tokens so substring semantics never loosen.
+                        legacy_hits: list[tuple[str, int, dict]] = []
+                        legacy_bigram_terms = [term for term in keywords if len(term) >= 3 and not _SINGLE_HAN_CHAR.search(term)]
+                        legacy_single_terms = [term for term in keywords if len(term) == 1 and not _SINGLE_HAN_CHAR.search(term)]
+                        seen_legacy_rowids = {rowid for _, rowid, _ in primary_hits}
+                        if legacy_bigram_terms:
+                            legacy_term_set = set(legacy_bigram_terms)
+                            legacy_params = [_legacy_bigram_match(legacy_bigram_terms), *batches, *role_params]
+                            legacy_order = order_by
+                            if latest_first:
+                                legacy_params.extend(batches)
+                            for batch_id, rowid, payload in db.execute(
+                                f"SELECT batch, rowid, payload FROM sources WHERE sources MATCH ? AND batch IN ({placeholders}){role_filter} ORDER BY {legacy_order}",
+                                legacy_params,
+                            ):
+                                if rowid in seen_legacy_rowids:
+                                    continue
+                                row = json.loads(payload)
+                                if legacy_term_set.intersection(_tokens(row["text"])):
+                                    seen_legacy_rowids.add(rowid)
+                                    legacy_hits.append((batch_id, rowid, row))
+                        if legacy_single_terms:
+                            legacy_single_set = set(legacy_single_terms)
+                            instr_predicate = " OR ".join("instr(words, ?) > 0" for _ in legacy_single_terms)
+                            single_params = [*legacy_single_terms, *batches, *role_params]
+                            single_order = "length(words) - length(replace(words, ' ', '')), rowid"
+                            if latest_first:
+                                batch_positions = " ".join(f"WHEN ? THEN {position}" for position in range(len(batches)))
+                                single_order = f"CASE batch {batch_positions} END DESC, rowid DESC"
+                                single_params.extend(batches)
+                            for batch_id, rowid, payload in db.execute(
+                                f"SELECT batch, rowid, payload FROM sources WHERE ({instr_predicate}) AND batch IN ({placeholders}){role_filter} ORDER BY {single_order}",
+                                single_params,
+                            ):
+                                if rowid in seen_legacy_rowids:
+                                    continue
+                                row = json.loads(payload)
+                                if legacy_single_set.intersection(_tokens(row["text"])):
+                                    seen_legacy_rowids.add(rowid)
+                                    legacy_hits.append((batch_id, rowid, row))
+
+                        combined_hits = [*primary_hits, *legacy_hits]
+                        if latest_first and legacy_hits:
+                            combined_hits.sort(key=lambda item: (batch_rank.get(item[0], -1), item[1]), reverse=True)
+                        for _, _, row in combined_hits:
+                            if row["id"] in latest_active:
+                                continue
+                            # Repeated archives share one result slot in either order.
+                            found.setdefault(row["id"], row)
+                            if len(found) == archive_limit:
+                                break
                 if excerpts and query is not None and found:
                     # A source may be archived at different lengths; select its first stored version, as history_read does.
                     ids = list(found)

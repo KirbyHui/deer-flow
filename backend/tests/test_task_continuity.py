@@ -1403,3 +1403,166 @@ def test_single_han_archived_excerpt_offsets_after_casefold_expansion(scoped):
     assert 0 < row["excerpt_start"] < row["excerpt_end"] <= len(text)
     assert row["excerpt_end"] - row["excerpt_start"] <= 600
     assert row["excerpt"] == text[row["excerpt_start"] : row["excerpt_end"]]
+
+
+@pytest.mark.parametrize(
+    ("text", "query"),
+    [
+        ("约定使用SQLite保存缓存。", "SQLite"),
+        ("后续用Qwen3生成摘要。", "Qwen3"),
+        ("用Go写API接口。", "API"),
+        ("方案A很棒。", "A"),
+        ("约定使用SQLite保存缓存。", "使用SQLite"),
+        ("约定使用SQLite保存缓存。", "保存缓存"),
+    ],
+)
+@pytest.mark.parametrize("archived", [False, True])
+def test_mixed_cjk_english_keywords_remain_searchable_after_compaction(scoped, text, query, archived):
+    message = HumanMessage(content=text, id="mixed-cjk-en")
+    state = {"messages": [message]}
+    if archived:
+        state = {"task_history": archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True))}
+    result = archive.lookup(state, scoped, query=query, excerpts=True)
+    assert result["status"] == "available"
+    assert len(result["results"]) == 1
+    row = result["results"][0]
+    assert row["message_id"] == "mixed-cjk-en"
+    assert row["excerpt_match"] is True
+    assert row["excerpt"] == text[row["excerpt_start"] : row["excerpt_end"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize(
+    ("text", "query"),
+    [
+        ("约定使用SQLite保存缓存。", "SQLite"),
+        ("后续用Qwen3生成摘要。", "Qwen3"),
+    ],
+)
+async def test_graph_compaction_recalls_english_keywords_adjacent_to_chinese(role_runtime, async_mode, text, query):
+    import json
+
+    message = HumanMessage(content=text, id="mixed-graph")
+    role_runtime.state = {"messages": [message]}
+    before = json.loads(history_search.invoke({"runtime": role_runtime, "query": query, "role": "user"}))
+    expected_source_id = before["results"][0]["id"]
+
+    graph = create_agent(model=StaticModel(), middleware=[compacting(TaskContinuityConfig(enabled=True))], state_schema=ThreadState, checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": role_runtime.context["thread_id"]}}
+    initial = {"messages": [message, *conversation()[1:]]}
+    state = await graph.ainvoke(initial, config=config, context=role_runtime.context) if async_mode else graph.invoke(initial, config=config, context=role_runtime.context)
+    assert state["task_history"]["batches"]
+    assert all(m.id != "mixed-graph" for m in state["messages"])
+
+    role_runtime.state = state
+    args = {"runtime": role_runtime, "query": query, "role": "user"}
+    after = json.loads(await history_search.ainvoke(args) if async_mode else history_search.invoke(args))
+    assert after["status"] == "available"
+    assert len(after["results"]) == 1
+    row = after["results"][0]
+    assert row["id"] == expected_source_id
+    assert row["excerpt_match"] is True
+    assert query in row["excerpt"]
+    original = json.loads(history_read.invoke({"runtime": role_runtime, "source_id": row["id"], "offset": row["excerpt_start"]}))
+    assert original["text"] == text
+    assert original["text"].startswith(row["excerpt"])
+
+
+def test_mixed_cjk_english_archived_search_keeps_whole_word_boundary(scoped):
+    message = HumanMessage(content="约定使用SQLite保存缓存。后续用Qwen3生成摘要。", id="mixed-whole-word")
+    history = archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True))
+    # Active search matches substrings; archived search requires complete non-Han tokens.
+    for partial in ("SQL", "Lite", "Qwen"):
+        assert len(archive.lookup({"messages": [message]}, scoped, query=partial)["results"]) == 1
+        assert archive.lookup({"task_history": history}, scoped, query=partial)["results"] == []
+    for exact in ("SQLite", "Qwen3"):
+        assert [row["message_id"] for row in archive.lookup({"task_history": history}, scoped, query=exact)["results"]] == ["mixed-whole-word"]
+
+
+def test_mixed_cjk_english_excerpt_offsets_survive_casefold_expansion(scoped):
+    text = ("Straße " * 180) + "约定使用SQLite保存缓存。" + (" suffix" * 150)
+    message = HumanMessage(content=text, id="mixed-excerpt")
+    history = archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True))
+    result = archive.lookup({"task_history": history}, scoped, query="SQLite", excerpts=True)
+    assert result["status"] == "available"
+    row = result["results"][0]
+    assert row["excerpt_match"] is True
+    assert "SQLite" in row["excerpt"]
+    assert 0 < row["excerpt_start"] < row["excerpt_end"] <= len(text)
+    assert row["excerpt_end"] - row["excerpt_start"] <= 600
+    assert row["excerpt"] == text[row["excerpt_start"] : row["excerpt_end"]]
+
+
+def test_legacy_bigram_archive_recovers_mixed_cjk_english_readonly_with_order_and_limits(scoped):
+    import json
+    import re
+    import sqlite3
+    from contextlib import closing
+
+    def _legacy_index_text(text: str) -> str:
+        tokens: list[str] = []
+        for match in re.finditer(r"[^\W_]+", text.casefold()):
+            word = match.group()
+            if re.search(r"[\u3400-\u9fff]", word):
+                for idx in range(max(1, len(word) - 1)):
+                    tokens.append(word[idx : idx + 2])
+            else:
+                tokens.append(word)
+        return " ".join(dict.fromkeys(tokens))
+
+    config = TaskContinuityConfig(enabled=True, max_batches=16)
+    legacy_old = HumanMessage(content="约定使用SQLite保存缓存。", id="legacy-old")
+    legacy_single = HumanMessage(content="方案A很棒。", id="legacy-single")
+    assistant_msg = AIMessage(content="助手提到SQLite配置。", id="legacy-ai")
+    newer_normal = HumanMessage(content="Spaced SQLite note.", id="new-spaced")
+    legacy_newest = HumanMessage(content="最终确认使用SQLite存储。", id="legacy-newest")
+
+    # Capture three batches, then rewrite batches 0 and 2's FTS `words` column
+    # to simulate an archive created by the pre-fix tokenizer.
+    h1 = archive.capture({}, scoped, [legacy_old, legacy_single, assistant_msg], config)
+    h2 = archive.capture({"task_history": h1}, scoped, [newer_normal], config)
+    h3 = archive.capture({"task_history": h2}, scoped, [legacy_newest], config)
+
+    path, _ = archive.scope(scoped)
+    legacy_batches = {h1["batches"][0], h3["batches"][-1]}
+    with closing(sqlite3.connect(path)) as db, db:
+        rows = db.execute("SELECT rowid, batch, id, payload FROM sources").fetchall()
+        for rowid, batch, source_id, payload in rows:
+            if batch in legacy_batches:
+                text = json.loads(payload)["text"]
+                db.execute("DELETE FROM sources WHERE rowid=?", (rowid,))
+                db.execute("INSERT INTO sources(rowid, batch, id, payload, words) VALUES (?, ?, ?, ?, ?)", (rowid, batch, source_id, payload, _legacy_index_text(text)))
+
+    original_bytes = path.read_bytes()
+    state = {"task_history": h3}
+
+    # Latest order across interleaved legacy and new batches (role filtered to human).
+    latest = archive.lookup(state, scoped, query="SQLite", role="human", excerpts=True, latest_first=True)
+    assert latest["status"] == "available"
+    assert [row["message_id"] for row in latest["results"]] == ["legacy-newest", "new-spaced", "legacy-old"]
+    assert all(row["excerpt_match"] and "SQLite" in row["excerpt"] for row in latest["results"])
+
+    # Single-character non-Han token adjacent to Han also recovers without loosening substring rules.
+    single_hit = archive.lookup(state, scoped, query="A", role="human", excerpts=True)
+    assert [row["message_id"] for row in single_hit["results"]] == ["legacy-single"]
+    assert single_hit["results"][0]["excerpt_match"] is True
+    assert archive.lookup(state, scoped, query="S", role="human")["results"] == []
+
+    # Partial substring still does not match legacy rows.
+    assert archive.lookup(state, scoped, query="SQL", role="human")["results"] == []
+
+    # Lookup must stay strictly read-only.
+    assert path.read_bytes() == original_bytes
+
+    # Distinct 8-source limit still holds across legacy rows.
+    many = [HumanMessage(content=f"第{i}条约定使用SQLite保存缓存。", id=f"legacy-many-{i}") for i in range(10)]
+    h_many = archive.capture({}, scoped, many, config)
+    with closing(sqlite3.connect(path)) as db, db:
+        for rowid, batch, source_id, payload in db.execute("SELECT rowid, batch, id, payload FROM sources WHERE batch=?", (h_many["batches"][-1],)).fetchall():
+            text = json.loads(payload)["text"]
+            db.execute("DELETE FROM sources WHERE rowid=?", (rowid,))
+            db.execute("INSERT INTO sources(rowid, batch, id, payload, words) VALUES (?, ?, ?, ?, ?)", (rowid, batch, source_id, payload, _legacy_index_text(text)))
+    limited = archive.lookup({"task_history": h_many}, scoped, query="SQLite", latest_first=True)
+    assert len(limited["results"]) == 8
+    assert [row["message_id"] for row in limited["results"]] == [f"legacy-many-{i}" for i in range(9, 1, -1)]
