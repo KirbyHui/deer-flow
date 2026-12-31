@@ -146,3 +146,136 @@ def test_env_module_pins_search_path_from_schema_option(monkeypatch: pytest.Monk
 
     assert captured["url"] == dsn
     assert captured["connect_args"] == build_asyncpg_connect_args("tenant_isolated")
+
+
+@pytest.mark.parametrize(
+    ("app_name", "timeout", "expected_timeout"),
+    [
+        ("web app", 5.0, 5.0),
+        ("deerflow+gateway", 10.0, 10.0),
+        ("100% ready", None, None),
+        ("", 3.0, 3.0),
+    ],
+)
+def test_env_module_forwards_translated_postgres_options_without_mangling(
+    monkeypatch: pytest.MonkeyPatch,
+    app_name: str,
+    timeout: float | None,
+    expected_timeout: float | None,
+) -> None:
+    """Alembic migrations preserve spaces, literal '+', and '%' in
+    application_name as well as connect_timeout alongside custom schemas."""
+    import asyncio
+    import importlib.util
+    from contextlib import asynccontextmanager
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    dsn = "postgresql+asyncpg://deerflow:p%40ss@localhost:5432/deerflow_test"
+    alembic_cfg = _get_alembic_config(
+        _fake_engine(dsn),
+        postgres_schema="tenant_isolated",
+        postgres_connect_args={"server_settings": {"application_name": app_name}, "timeout": timeout},
+    )
+
+    captured: dict[str, object] = {}
+
+    class _FakeAsyncEngine:
+        url = make_url(dsn)
+        sync_engine = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+        @asynccontextmanager
+        async def connect(self):
+            class _Conn:
+                async def run_sync(self, _fn):
+                    return None
+
+            yield _Conn()
+
+        async def dispose(self):
+            return None
+
+    def _fake_create_async_engine(url, **kwargs):
+        captured["url"] = url
+        captured["connect_args"] = kwargs.get("connect_args")
+        return _FakeAsyncEngine()
+
+    fake_ctx = MagicMock()
+    fake_ctx.config = alembic_cfg
+    fake_ctx.is_offline_mode.return_value = True
+
+    monkeypatch.setattr("alembic.context", fake_ctx)
+    env_path = Path(__file__).resolve().parents[1] / "packages/harness/deerflow/persistence/migrations/env.py"
+    spec = importlib.util.spec_from_file_location("_test_migrations_env_options", env_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "create_async_engine", _fake_create_async_engine)
+
+    asyncio.run(mod.run_migrations_online())
+
+    assert captured["url"] == dsn
+    assert captured["connect_args"] == {
+        "server_settings": {"application_name": app_name, "search_path": "tenant_isolated"},
+        "timeout": expected_timeout,
+    }
+
+
+def test_env_module_translates_direct_alembic_url_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Direct alembic CLI URLs containing application_name/connect_timeout are
+    translated to asyncpg connect_args and stripped from the engine URL."""
+    import asyncio
+    import importlib.util
+    from contextlib import asynccontextmanager
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from alembic.config import Config
+
+    raw_dsn = "postgresql://deerflow:p%40ss@localhost:5432/deerflow_test?application_name=web%20app&connect_timeout=7"
+    alembic_cfg = Config()
+    alembic_cfg.set_main_option("sqlalchemy.url", _escape_url_for_alembic(raw_dsn))
+
+    captured: dict[str, object] = {}
+
+    class _FakeAsyncEngine:
+        url = make_url("postgresql+asyncpg://deerflow:p%40ss@localhost:5432/deerflow_test")
+        sync_engine = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+        @asynccontextmanager
+        async def connect(self):
+            class _Conn:
+                async def run_sync(self, _fn):
+                    return None
+
+            yield _Conn()
+
+        async def dispose(self):
+            return None
+
+    def _fake_create_async_engine(url, **kwargs):
+        captured["url"] = url
+        captured["connect_args"] = kwargs.get("connect_args")
+        return _FakeAsyncEngine()
+
+    fake_ctx = MagicMock()
+    fake_ctx.config = alembic_cfg
+    fake_ctx.is_offline_mode.return_value = True
+
+    monkeypatch.setattr("alembic.context", fake_ctx)
+    env_path = Path(__file__).resolve().parents[1] / "packages/harness/deerflow/persistence/migrations/env.py"
+    spec = importlib.util.spec_from_file_location("_test_migrations_env_direct_url", env_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "create_async_engine", _fake_create_async_engine)
+
+    asyncio.run(mod.run_migrations_online())
+
+    assert captured["url"] == "postgresql+asyncpg://deerflow:p%40ss@localhost:5432/deerflow_test"
+    assert captured["connect_args"] == {
+        "server_settings": {"application_name": "web app"},
+        "timeout": 7.0,
+    }

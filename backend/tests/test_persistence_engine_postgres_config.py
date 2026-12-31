@@ -387,3 +387,122 @@ async def test_init_engine_sqlite_omits_postgres_kwargs_and_keeps_wal_listener(t
             cursor.close.assert_called_once_with()
         finally:
             await engine_mod.close_engine()
+
+
+@pytest.mark.asyncio
+async def test_init_engine_from_config_translates_url_application_name_and_connect_timeout(monkeypatch) -> None:
+    config = DatabaseConfig(
+        backend="postgres",
+        postgres_url="postgresql://user:p%40ss@localhost/deerflow?application_name=web%20app&connect_timeout=5&sslmode=require",
+        postgres_schema="tenant_a",
+        command_timeout=90,
+    )
+    initial_engine = MagicMock()
+    initial_engine.dispose = AsyncMock()
+    initial_engine.begin = MagicMock(return_value=AsyncMock(__aenter__=AsyncMock(return_value=AsyncMock()), __aexit__=AsyncMock(return_value=None)))
+    retry_engine = MagicMock()
+    retry_engine.dispose = AsyncMock()
+    retry_engine.begin = MagicMock(return_value=AsyncMock(__aenter__=AsyncMock(return_value=AsyncMock()), __aexit__=AsyncMock(return_value=None)))
+    bootstrap_schema = AsyncMock(side_effect=[_PostgresError("3D000", 'database "deerflow" does not exist'), None])
+    auto_create = AsyncMock()
+
+    monkeypatch.setitem(sys.modules, "asyncpg", ModuleType("asyncpg"))
+    with (
+        patch.object(engine_mod, "create_async_engine", side_effect=[initial_engine, retry_engine]) as create_engine,
+        patch.object(engine_mod, "async_sessionmaker", return_value=MagicMock()),
+        patch.object(engine_mod, "_auto_create_postgres_db", new=auto_create),
+        patch("deerflow.persistence.bootstrap.bootstrap_schema", new=bootstrap_schema),
+    ):
+        try:
+            await engine_mod.init_engine_from_config(config)
+
+            expected_url = "postgresql+asyncpg://user:p%40ss@localhost/deerflow?ssl=require"
+            expected_url_connect_args = {"server_settings": {"application_name": "web app"}, "timeout": 5.0}
+            expected_engine_connect_args = {
+                "server_settings": {"application_name": "web app", "search_path": "tenant_a"},
+                "timeout": 5.0,
+                "command_timeout": 90.0,
+            }
+            assert len(create_engine.call_args_list) == 2
+            for engine_call in create_engine.call_args_list:
+                assert engine_call.args == (expected_url,)
+                assert engine_call.kwargs["connect_args"] == expected_engine_connect_args
+            auto_create.assert_awaited_once_with(expected_url, connect_args=expected_url_connect_args)
+            assert bootstrap_schema.await_args_list == [
+                call(
+                    initial_engine,
+                    backend="postgres",
+                    postgres_schema="tenant_a",
+                    sqlite_synchronous=None,
+                    postgres_connect_args=expected_url_connect_args,
+                ),
+                call(
+                    retry_engine,
+                    backend="postgres",
+                    postgres_schema="tenant_a",
+                    postgres_connect_args=expected_url_connect_args,
+                ),
+            ]
+        finally:
+            await engine_mod.close_engine()
+
+
+@pytest.mark.asyncio
+async def test_init_engine_direct_postgres_url_with_options_translates_for_asyncpg(monkeypatch) -> None:
+    raw_url = "postgresql+asyncpg://user:password@localhost/deerflow?application_name=deerflow+gw&connect_timeout=0"
+    mock_engine = MagicMock()
+    mock_engine.dispose = AsyncMock()
+    bootstrap_schema = AsyncMock()
+
+    monkeypatch.setitem(sys.modules, "asyncpg", ModuleType("asyncpg"))
+    with (
+        patch.object(engine_mod, "create_async_engine", return_value=mock_engine) as create_engine,
+        patch.object(engine_mod, "async_sessionmaker", return_value=MagicMock()),
+        patch("deerflow.persistence.bootstrap.bootstrap_schema", new=bootstrap_schema),
+    ):
+        try:
+            await engine_mod.init_engine(backend="postgres", url=raw_url)
+
+            assert create_engine.call_args.args == ("postgresql+asyncpg://user:password@localhost/deerflow",)
+            assert create_engine.call_args.kwargs["connect_args"] == {
+                "server_settings": {"application_name": "deerflow+gw"},
+                "timeout": None,
+                "command_timeout": engine_mod.POSTGRES_COMMAND_TIMEOUT_SECONDS,
+            }
+        finally:
+            await engine_mod.close_engine()
+
+
+@pytest.mark.asyncio
+async def test_auto_create_postgres_db_strips_and_forwards_translated_url_options() -> None:
+    captured: dict[str, object] = {}
+
+    class _FakeMaintEngine:
+        def connect(self):
+            return self
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return None
+
+        async def execute(self, _stmt):
+            return None
+
+        async def dispose(self):
+            return None
+
+    def _fake_create_engine(url, **kwargs):
+        captured["url"] = url
+        captured["kwargs"] = kwargs
+        return _FakeMaintEngine()
+
+    with patch.object(engine_mod, "create_async_engine", side_effect=_fake_create_engine):
+        await engine_mod._auto_create_postgres_db("postgresql://user:p%40ss@localhost/deerflow_new?application_name=web%20app&connect_timeout=5&sslmode=require")
+
+    assert captured["url"].render_as_string(hide_password=False) == "postgresql+asyncpg://user:p%40ss@localhost/postgres?ssl=require"
+    assert captured["kwargs"] == {
+        "isolation_level": "AUTOCOMMIT",
+        "connect_args": {"server_settings": {"application_name": "web app"}, "timeout": 5.0},
+    }

@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
@@ -48,10 +49,12 @@ def _postgres_engine_kwargs(
     pool_size: int,
     pool_recycle: int = POSTGRES_POOL_RECYCLE_SECONDS,
     command_timeout: float | None = POSTGRES_COMMAND_TIMEOUT_SECONDS,
-    connect_args: dict[str, object] | None = None,
+    connect_args: Mapping[str, Any] | None = None,
 ) -> dict[str, object]:
     """Build the shared SQLAlchemy engine options for PostgreSQL."""
-    merged_connect_args = dict(connect_args or {})
+    from deerflow.persistence.postgres_url import merge_asyncpg_connect_args
+
+    merged_connect_args = merge_asyncpg_connect_args(connect_args)
     if command_timeout is not None:
         merged_connect_args["command_timeout"] = command_timeout
     return {
@@ -113,7 +116,7 @@ def _is_duplicate_database_error(exc: BaseException) -> bool:
     return _has_sqlstate(exc, _DUPLICATE_DATABASE_SQLSTATE)
 
 
-async def _auto_create_postgres_db(url: str) -> None:
+async def _auto_create_postgres_db(url: str, *, connect_args: Mapping[str, Any] | None = None) -> None:
     """Connect to the ``postgres`` maintenance DB and CREATE DATABASE.
 
     The target database name is extracted from *url*.  The connection is
@@ -124,14 +127,21 @@ async def _auto_create_postgres_db(url: str) -> None:
     from sqlalchemy import text
     from sqlalchemy.engine.url import make_url
 
-    parsed = make_url(url)
+    from deerflow.persistence.postgres_url import merge_asyncpg_connect_args, split_asyncpg_url
+
+    clean_url, url_connect_args = split_asyncpg_url(url)
+    parsed = make_url(clean_url)
     db_name = parsed.database
     if not db_name:
         raise ValueError("Cannot auto-create database: no database name in URL")
 
     # Connect to the default 'postgres' database to issue CREATE DATABASE
     maint_url = parsed.set(database="postgres")
-    maint_engine = create_async_engine(maint_url, isolation_level="AUTOCOMMIT")
+    maint_connect_args = merge_asyncpg_connect_args(url_connect_args, connect_args)
+    engine_kwargs: dict[str, Any] = {"isolation_level": "AUTOCOMMIT"}
+    if maint_connect_args:
+        engine_kwargs["connect_args"] = maint_connect_args
+    maint_engine = create_async_engine(maint_url, **engine_kwargs)
     try:
         try:
             async with maint_engine.connect() as conn:
@@ -166,6 +176,7 @@ async def init_engine(
     sqlite_dir: str = "",
     sqlite_synchronous: SqliteSynchronous | None = None,
     postgres_schema: str = "",
+    postgres_connect_args: Mapping[str, Any] | None = None,
 ) -> None:
     """Create the async engine and session factory, then auto-create tables.
 
@@ -205,6 +216,7 @@ async def init_engine(
                 "single-node deployment."
             ) from None
 
+    effective_pg_url_connect_args: dict[str, Any] = {}
     if backend == "sqlite":
         import os
 
@@ -225,8 +237,11 @@ async def init_engine(
             configure_app_connection(dbapi_conn, sqlite_synchronous)
     elif backend == "postgres":
         from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
+        from deerflow.persistence.postgres_url import merge_asyncpg_connect_args, split_asyncpg_url
 
-        pg_connect_args = build_asyncpg_connect_args(postgres_schema)
+        url, url_connect_args = split_asyncpg_url(url)
+        effective_pg_url_connect_args = merge_asyncpg_connect_args(url_connect_args, postgres_connect_args)
+        pg_connect_args = merge_asyncpg_connect_args(effective_pg_url_connect_args, build_asyncpg_connect_args(postgres_schema))
         _engine = create_async_engine(
             url,
             **_postgres_engine_kwargs(
@@ -265,16 +280,23 @@ async def init_engine(
             async with _engine.begin() as conn:
                 await conn.execute(CreateSchema(postgres_schema, if_not_exists=True))
 
+    bootstrap_pg_kwargs: dict[str, Any] = {}
+    if backend == "postgres" and effective_pg_url_connect_args:
+        bootstrap_pg_kwargs["postgres_connect_args"] = effective_pg_url_connect_args
+
     try:
         await _ensure_postgres_schema()
-        await bootstrap_schema(_engine, backend=backend, postgres_schema=postgres_schema, sqlite_synchronous=sqlite_synchronous)
+        await bootstrap_schema(_engine, backend=backend, postgres_schema=postgres_schema, sqlite_synchronous=sqlite_synchronous, **bootstrap_pg_kwargs)
     except Exception as exc:
         if backend == "postgres" and _is_missing_database_error(exc):
             # Database not yet created -- attempt to auto-create it, then retry.
             # Any other bootstrap failure is re-raised untouched: a
             # CREATE DATABASE attempt would replace it with "already exists"
             # or "permission denied to create database".
-            await _auto_create_postgres_db(url)
+            if effective_pg_url_connect_args:
+                await _auto_create_postgres_db(url, connect_args=effective_pg_url_connect_args)
+            else:
+                await _auto_create_postgres_db(url)
             # Rebuild engine against the now-existing database. The rebuilt
             # engine MUST keep the same connect_args so the retried bootstrap
             # lands in the target schema, not the default one.
@@ -291,7 +313,7 @@ async def init_engine(
             )
             _session_factory = async_sessionmaker(_engine, expire_on_commit=False)
             await _ensure_postgres_schema()
-            await bootstrap_schema(_engine, backend=backend, postgres_schema=postgres_schema)
+            await bootstrap_schema(_engine, backend=backend, postgres_schema=postgres_schema, **bootstrap_pg_kwargs)
         else:
             raise
 
@@ -303,6 +325,11 @@ async def init_engine_from_config(config) -> None:
     if config.backend == "memory":
         await init_engine("memory")
         return
+    postgres_connect_args: dict[str, Any] | None = None
+    if config.backend == "postgres":
+        from deerflow.persistence.postgres_url import extract_asyncpg_connect_args
+
+        postgres_connect_args = extract_asyncpg_connect_args(config.postgres_url) or None
     await init_engine(
         backend=config.backend,
         url=config.app_sqlalchemy_url,
@@ -313,6 +340,7 @@ async def init_engine_from_config(config) -> None:
         sqlite_dir=config.sqlite_dir if config.backend == "sqlite" else "",
         sqlite_synchronous=config.sqlite_synchronous if config.backend == "sqlite" else None,
         postgres_schema=config.postgres_schema if config.backend == "postgres" else "",
+        postgres_connect_args=postgres_connect_args,
     )
 
 

@@ -89,6 +89,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import weakref
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -317,7 +318,13 @@ def _alembic_safe_url(engine: AsyncEngine) -> str:
     return _escape_url_for_alembic(rendered)
 
 
-def _get_alembic_config(engine: AsyncEngine, *, postgres_schema: str = "", sqlite_synchronous: SqliteSynchronous | None = None) -> AlembicConfig:
+def _get_alembic_config(
+    engine: AsyncEngine,
+    *,
+    postgres_schema: str = "",
+    sqlite_synchronous: SqliteSynchronous | None = None,
+    postgres_connect_args: Mapping[str, Any] | None = None,
+) -> AlembicConfig:
     """Build an in-process alembic config pointing at our migrations dir.
 
     Avoids reading ``alembic.ini`` from disk so the production runtime doesn't
@@ -339,6 +346,13 @@ def _get_alembic_config(engine: AsyncEngine, *, postgres_schema: str = "", sqlit
     cfg.set_main_option("sqlalchemy.url", _alembic_safe_url(engine))
     if postgres_schema:
         cfg.set_main_option("deerflow_pg_schema", postgres_schema)
+    if postgres_connect_args:
+        server_settings = postgres_connect_args.get("server_settings")
+        if isinstance(server_settings, Mapping) and "application_name" in server_settings:
+            cfg.set_main_option("deerflow_pg_application_name", _escape_url_for_alembic(str(server_settings["application_name"])))
+        if "timeout" in postgres_connect_args:
+            timeout = postgres_connect_args["timeout"]
+            cfg.set_main_option("deerflow_pg_connect_timeout", "none" if timeout is None else str(timeout))
     if sqlite_synchronous:
         cfg.set_main_option("deerflow_sqlite_synchronous", sqlite_synchronous)
     return cfg
@@ -640,7 +654,14 @@ def _bootstrap_lock(engine: AsyncEngine, *, backend: str):
 # ---------------------------------------------------------------------------
 
 
-async def bootstrap_schema(engine: AsyncEngine, *, backend: str, postgres_schema: str = "", sqlite_synchronous: SqliteSynchronous | None = None) -> None:
+async def bootstrap_schema(
+    engine: AsyncEngine,
+    *,
+    backend: str,
+    postgres_schema: str = "",
+    sqlite_synchronous: SqliteSynchronous | None = None,
+    postgres_connect_args: Mapping[str, Any] | None = None,
+) -> None:
     """Bring the DB schema to head.
 
     Postgres calls are serialised across processes with an advisory lock.
@@ -665,6 +686,7 @@ async def bootstrap_schema(engine: AsyncEngine, *, backend: str, postgres_schema
         engine,
         postgres_schema=postgres_schema if backend == "postgres" else "",
         sqlite_synchronous=sqlite_synchronous if backend == "sqlite" else None,
+        postgres_connect_args=postgres_connect_args if backend == "postgres" else None,
     )
 
     async with _bootstrap_lock(engine, backend=backend):

@@ -123,15 +123,29 @@ async def run_migrations_online() -> None:
     # ORM tables land in the custom schema. ``init_engine`` has already created
     # the schema (``CREATE SCHEMA IF NOT EXISTS``) before bootstrap runs.
     pg_schema = config.get_main_option("deerflow_pg_schema")
+    pg_application_name = config.get_main_option("deerflow_pg_application_name")
+    pg_connect_timeout = config.get_main_option("deerflow_pg_connect_timeout")
     connect_args: dict = {}
     # Accept both the canonical ``postgresql`` scheme and libpq's ``postgres``
     # short scheme (with or without a SQLAlchemy ``+driver`` suffix) so a
-    # ``postgres://`` DSN still gets its search_path pinned instead of silently
-    # writing ``alembic_version`` + migration DDL to the default schema.
-    if pg_schema and url and url.split("+", 1)[0].split(":", 1)[0] in {"postgresql", "postgres"}:
-        from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
+    # ``postgres://`` DSN still gets its search_path and libpq URL options
+    # translated for asyncpg instead of failing or targeting ``public``.
+    if url and url.split("+", 1)[0].split(":", 1)[0] in {"postgresql", "postgres"}:
+        from deerflow.persistence.postgres_url import merge_asyncpg_connect_args, split_asyncpg_url
 
-        connect_args = build_asyncpg_connect_args(pg_schema)
+        clean_url, url_connect_args = split_asyncpg_url(url)
+        if url_connect_args:
+            url = clean_url
+        alembic_pg_connect_args: dict = {}
+        if pg_application_name is not None:
+            alembic_pg_connect_args["server_settings"] = {"application_name": pg_application_name}
+        if pg_connect_timeout is not None:
+            alembic_pg_connect_args["timeout"] = None if pg_connect_timeout == "none" else float(pg_connect_timeout)
+        connect_args = merge_asyncpg_connect_args(url_connect_args, alembic_pg_connect_args)
+        if pg_schema:
+            from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
+
+            connect_args = merge_asyncpg_connect_args(connect_args, build_asyncpg_connect_args(pg_schema))
 
     connectable = create_async_engine(url, connect_args=connect_args)
 

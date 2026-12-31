@@ -82,6 +82,116 @@ def test_asyncpg_url_rejects_other_drivers(scheme):
         normalize_asyncpg_url(f"{scheme}://user:password@localhost/test")
 
 
+@pytest.mark.parametrize("scheme", ["postgres", "postgresql", "postgresql+asyncpg"])
+@pytest.mark.parametrize(
+    ("raw_app_name", "expected_app_name"),
+    [
+        ("deerflow_gateway", "deerflow_gateway"),
+        ("web%20app", "web app"),
+        ("deerflow+gateway", "deerflow+gateway"),
+        ("100%25%20ready", "100% ready"),
+        ("", ""),
+    ],
+)
+@pytest.mark.parametrize(
+    ("raw_timeout", "expected_timeout"),
+    [
+        ("5", 5.0),
+        ("+5", 5.0),
+        ("0", None),
+    ],
+)
+def test_application_name_and_connect_timeout_translate_for_asyncpg(
+    scheme,
+    raw_app_name,
+    expected_app_name,
+    raw_timeout,
+    expected_timeout,
+):
+    from deerflow.persistence.postgres_url import extract_asyncpg_connect_args, split_asyncpg_url
+
+    uri = f"{scheme}://us%40er:p%40ss@localhost:5432/deerflow_test?application_name={raw_app_name}&connect_timeout={raw_timeout}&sslmode=require&target_session_attrs=read-write"
+    config = DatabaseConfig(backend="postgres", postgres_url=uri)
+
+    normalized, connect_args = split_asyncpg_url(uri)
+    assert normalized == config.app_sqlalchemy_url
+    assert connect_args == {
+        "server_settings": {"application_name": expected_app_name},
+        "timeout": expected_timeout,
+    }
+    assert extract_asyncpg_connect_args(uri) == connect_args
+
+    parsed_url = make_url(normalized)
+    _, dialect_kwargs = parsed_url.get_dialect()().create_connect_args(parsed_url)
+    assert "application_name" not in dialect_kwargs
+    assert "connect_timeout" not in dialect_kwargs
+    assert dialect_kwargs["ssl"] == "require"
+    assert dialect_kwargs["target_session_attrs"] == "read-write"
+
+    # libpq / psycopg consumer URL keeps the original query options intact.
+    assert config.postgres_url == uri
+    assert make_url(config.app_sync_sqlalchemy_url).query == make_url(uri).query
+
+
+def test_split_asyncpg_url_accepts_sqlalchemy_url_object_without_mangling_spaces():
+    from deerflow.persistence.postgres_url import split_asyncpg_url
+
+    url_obj = make_url("postgresql+asyncpg://user:pass@localhost/db").set(query={"application_name": "web app", "connect_timeout": "5", "sslmode": "require"})
+    normalized, connect_args = split_asyncpg_url(url_obj)
+    assert make_url(normalized).query == {"ssl": "require"}
+    assert connect_args == {"server_settings": {"application_name": "web app"}, "timeout": 5.0}
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_match"),
+    [
+        ("connect_timeout=", "connect_timeout"),
+        ("connect_timeout=5s", "connect_timeout"),
+        ("connect_timeout=-1", "connect_timeout"),
+        ("connect_timeout=1.5", "connect_timeout"),
+        (f"connect_timeout={'9' * 400}", "connect_timeout"),
+        ("connect_timeout=5&connect_timeout=10", "connect_timeout"),
+        ("application_name=a&application_name=b", "application_name"),
+    ],
+)
+def test_invalid_or_repeated_translated_options_rejected_without_secrets(query, expected_match):
+    from deerflow.persistence.postgres_url import extract_asyncpg_connect_args, normalize_asyncpg_url
+
+    uri = f"postgresql://user:super-secret@localhost/test?{query}"
+    for fn in (normalize_asyncpg_url, extract_asyncpg_connect_args):
+        with pytest.raises(ValueError, match=expected_match) as caught:
+            fn(uri)
+        assert "super-secret" not in str(caught.value)
+
+
+def test_merge_asyncpg_connect_args_handles_none_server_settings_and_precedence():
+    from deerflow.persistence.postgres_url import merge_asyncpg_connect_args
+
+    base = {"server_settings": {"application_name": "from-url"}, "timeout": 5.0}
+
+    # Explicit server_settings=None (valid in asyncpg.connect) must not raise TypeError.
+    merged_none = merge_asyncpg_connect_args(base, {"server_settings": None})
+    assert merged_none == {"server_settings": {"application_name": "from-url"}, "timeout": 5.0}
+
+    # Explicit search_path combines with URL application_name without mutating inputs.
+    override_schema = {"server_settings": {"search_path": "tenant_a"}, "command_timeout": 30}
+    merged_schema = merge_asyncpg_connect_args(base, override_schema)
+    assert merged_schema == {
+        "server_settings": {"application_name": "from-url", "search_path": "tenant_a"},
+        "timeout": 5.0,
+        "command_timeout": 30,
+    }
+    assert base == {"server_settings": {"application_name": "from-url"}, "timeout": 5.0}
+    assert override_schema == {"server_settings": {"search_path": "tenant_a"}, "command_timeout": 30}
+
+    # Explicit application_name and timeout win over URL-derived values.
+    merged_override = merge_asyncpg_connect_args(
+        base,
+        {"server_settings": {"application_name": "explicit-app"}, "timeout": 12.0},
+    )
+    assert merged_override == {"server_settings": {"application_name": "explicit-app"}, "timeout": 12.0}
+
+
 @pytest.mark.asyncio
 async def test_raw_libpq_url_bootstraps_through_database_config():
     uri = os.environ.get("TEST_POSTGRES_URI")
